@@ -1,0 +1,25 @@
+# Нууц: түлхүүр, token (загвар болох .env.example л орно)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python-ы түр файл
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Бүртгэл, түр файл
+*.log
+*.tmp
+*.bak
+~$*
+
+# Систем ба засварлагчийн файл
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
