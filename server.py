@@ -1,38 +1,47 @@
 """Наран Кофе хуудас ба AI туслахын сервер.
 
-Бэлтгэх:  python -m pip install pypdf
+Бэлтгэх:  python -m pip install -r requirements.txt
           .env файлд OPENAI_API_KEY, CHIMEGE_TOKEN-оо бичнэ (.env.example-ийг хар)
 Асаах:    python server.py
 Зогсоох:  Ctrl + C
 
 6000 портыг Chrome, Edge, Firefox хөтчүүд хаадаг тул
 мөн хуудсыг 6001 порт дээр давхар гаргана.
+
+Интернэтэд байршуулахад үйлчилгээ нь PORT хувьсагч өгдөг. Тэр үед
+зөвхөн тэр порт дээр, гаднаас хандаж болохоор асна.
 """
+import http.client
 import io
 import json
+import os
 import sys
 import threading
-import urllib.error
-import urllib.request
 import wave
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pypdf import PdfReader
 
-HOST = "127.0.0.1"  # зөвхөн энэ компьютероос нээгдэнэ
-PORTS = (6000, 6001)
+DEPLOYED = "PORT" in os.environ  # байршуулах үйлчилгээ PORT-ыг өгдөг
+if DEPLOYED:
+    HOST = "0.0.0.0"  # nosec B104 - интернэтэд гаргахад гаднаас хандах ёстой
+    PORTS = (int(os.environ["PORT"]),)
+else:
+    HOST = "127.0.0.1"  # зөвхөн энэ компьютероос нээгдэнэ
+    PORTS = (6000, 6001)
 FOLDER = Path(__file__).resolve().parent
 PAGE = FOLDER / "index.html"
 PDF = FOLDER / "medlegiin-san.pdf"
 ENV = FOLDER / ".env"
 
-OPENAI_URL = "https://api.openai.com/v1/responses"
+OPENAI_API = ("api.openai.com", "/v1/responses")
 MODEL = "gpt-6-luna"  # OpenAI-ийн хямд, хурдан модель
 
-CHIMEGE_URL = "https://api.chimege.com/v1.2/transcribe"
+CHIMEGE_API = ("api.chimege.com", "/v1.2/transcribe")
 MAX_AUDIO = 2_000_000  # бичлэгийн дээд хэмжээ (Chimege 3 MB хүртэл авдаг)
 
 MAX_BODY = 40_000      # нэг хүсэлтийн дээд хэмжээ (байт)
@@ -63,13 +72,28 @@ class ChatError(Exception):
 
 
 def read_secret(wanted):
-    """Түлхүүр, token-ыг .env файлаас уншина. Хөтөч рүү хэзээ ч илгээхгүй."""
+    """Түлхүүр, token-ыг .env файлаас, байхгүй бол серверийн тохиргооноос уншина.
+
+    Хөтөч рүү хэзээ ч илгээхгүй.
+    """
     if ENV.exists():
         for line in ENV.read_text(encoding="utf-8-sig").splitlines():
             name, _, value = line.partition("=")
             if name.strip() == wanted:
                 return value.strip().strip("\"'")
-    return ""
+    return os.environ.get(wanted, "").strip()
+
+
+def post_https(api, body, headers):
+    """Зөвхөн https-ээр илгээнэ. (төлөв, толгой, агуулга) буцаана."""
+    host, path = api
+    connection = http.client.HTTPSConnection(host, timeout=45)
+    try:
+        connection.request("POST", path, body, headers)
+        response = connection.getresponse()
+        return response.status, response.headers, response.read()
+    finally:
+        connection.close()
 
 
 @lru_cache(maxsize=1)
@@ -117,24 +141,23 @@ def ask_openai(messages):
         "max_output_tokens": 2000,
         "store": False,
     }
-    request = urllib.request.Request(
-        OPENAI_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
-    )
     busy = "AI туслах түр ажиллахгүй байна. Дахин оролдох эсвэл 9911-2233 дугаарт залгана уу."
     try:
-        with urllib.request.urlopen(request, timeout=45) as response:
-            answer = json.load(response)
-    except urllib.error.HTTPError as error:
+        status, _, body = post_https(
+            OPENAI_API,
+            json.dumps(payload).encode("utf-8"),
+            {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+        )
+        answer = json.loads(body) if status == 200 else {}
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        print(f"OpenAI-тай холбогдож чадсангүй: {type(error).__name__}", flush=True)
+        raise ChatError(502, busy) from None
+    if status != 200:
         # Шалтгааныг зөвхөн терминалд бичнэ, түлхүүрийг бичихгүй
         reasons = {401: "түлхүүр буруу", 403: "түлхүүрт эрх алга", 404: "модель олдсонгүй",
                    429: "хязгаар хэтэрсэн эсвэл дансны үлдэгдэл дууссан"}
-        print(f"OpenAI алдаа {error.code}: {reasons.get(error.code, 'хүсэлт амжилтгүй')}", flush=True)
-        raise ChatError(502, busy) from None
-    except (OSError, ValueError) as error:
-        print(f"OpenAI-тай холбогдож чадсангүй: {type(error).__name__}", flush=True)
-        raise ChatError(502, busy) from None
+        print(f"OpenAI алдаа {status}: {reasons.get(status, 'хүсэлт амжилтгүй')}", flush=True)
+        raise ChatError(502, busy)
 
     text = "".join(
         part.get("text", "")
@@ -161,26 +184,25 @@ def transcribe(audio):
     if not token:
         raise ChatError(503, "Яриа таних үйлчилгээ хараахан тохируулагдаагүй байна. Асуултаа бичнэ үү.")
 
-    request = urllib.request.Request(
-        CHIMEGE_URL,
-        data=audio,
-        headers={"Content-Type": "application/octet-stream", "Punctuate": "true", "Token": token},
-    )
     busy = "Яриаг текст болгож чадсангүй. Дахин оролдох эсвэл асуултаа бичнэ үү."
     try:
-        with urllib.request.urlopen(request, timeout=45) as response:
-            text = response.read().decode("utf-8").strip()
-    except urllib.error.HTTPError as error:
+        status, headers, body = post_https(
+            CHIMEGE_API,
+            audio,
+            {"Content-Type": "application/octet-stream", "Punctuate": "true", "Token": token},
+        )
+        text = body.decode("utf-8").strip() if status == 200 else ""
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        print(f"Chimege-тэй холбогдож чадсангүй: {type(error).__name__}", flush=True)
+        raise ChatError(502, busy) from None
+    if status != 200:
         # Шалтгааныг зөвхөн терминалд бичнэ, token-ыг бичихгүй
         reasons = {"1000": "token буруу", "1001": "token алга", "1002": "token идэвхгүй",
                    "1003": "token түр хаагдсан", "2001": "бичлэг хэт том",
                    "2002": "бичлэг хэт жижиг", "2003": "бичлэг хэт богино"}
-        code = error.headers.get("Error-Code", "")
-        print(f"Chimege алдаа {error.code} {code}: {reasons.get(code, 'хүсэлт амжилтгүй')}", flush=True)
-        raise ChatError(502, busy) from None
-    except (OSError, ValueError) as error:
-        print(f"Chimege-тэй холбогдож чадсангүй: {type(error).__name__}", flush=True)
-        raise ChatError(502, busy) from None
+        code = headers.get("Error-Code", "")
+        print(f"Chimege алдаа {status} {code}: {reasons.get(code, 'хүсэлт амжилтгүй')}", flush=True)
+        raise ChatError(502, busy)
     if not text:
         raise ChatError(422, "Яриа сонсогдсонгүй. Микрофондоо ойртоод дахин ярина уу.")
     return text
@@ -228,7 +250,9 @@ class Handler(BaseHTTPRequestHandler):
             # Өөр вэб сайт таны түлхүүрээр асуулт явуулахаас сэргийлнэ
             hosts = {f"{name}:{port}" for name in ("localhost", "127.0.0.1") for port in PORTS}
             host, origin = self.headers.get("Host", ""), self.headers.get("Origin")
-            if host not in hosts or (origin and origin != f"http://{host}"):
+            if not DEPLOYED and host not in hosts:
+                raise ChatError(403, "Зөвшөөрөгдөөгүй хүсэлт.")
+            if origin and urlsplit(origin).netloc != host:
                 raise ChatError(403, "Зөвшөөрөгдөөгүй хүсэлт.")
             if self.path == "/api/transcribe":
                 self.reply_json(200, {"text": transcribe(self.read_body("audio/wav", MAX_AUDIO))})
@@ -260,10 +284,13 @@ def main():
 
     print("Сервер аслаа. Зогсоох бол Ctrl + C дарна уу.")
     if not read_secret("OPENAI_API_KEY"):
-        print("Анхаар: .env файлд OPENAI_API_KEY алга. Чат хариулахгүй.")
+        print("Анхаар: OPENAI_API_KEY алга. Чат хариулахгүй.")
     if not read_secret("CHIMEGE_TOKEN"):
-        print("Анхаар: .env файлд CHIMEGE_TOKEN алга. Микрофон ажиллахгүй.")
-    print("Хөтчөөр нээх хаяг: http://localhost:6001", flush=True)
+        print("Анхаар: CHIMEGE_TOKEN алга. Микрофон ажиллахгүй.")
+    if DEPLOYED:
+        print(f"Порт: {PORTS[0]}", flush=True)
+    else:
+        print("Хөтчөөр нээх хаяг: http://localhost:6001", flush=True)
     try:
         threading.Event().wait()
     except KeyboardInterrupt:
